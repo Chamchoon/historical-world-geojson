@@ -179,17 +179,25 @@ def query_ohm(target_year=None, target_date=None, bbox=None, admin_level=2, time
     print(f"    Target Snapshot: {query_date}")
     print(f"    Admin Level: {admin_level}")
 
-    resp = requests.post(
-        OHM_OVERPASS_URL,
-        data={"data": ql_query},
-        headers={"User-Agent": "HistoricalMapsGeoJSONExtractor/1.0"},
-        timeout=timeout + 30
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    elements = data.get("elements", [])
-    print(f"[+] Received {len(elements)} relation elements from OHM.")
-    return elements
+    import time
+    for attempt in range(3):
+        try:
+            resp = requests.post(
+                OHM_OVERPASS_URL,
+                data={"data": ql_query},
+                headers={"User-Agent": "HistoricalMapsGeoJSONExtractor/1.0"},
+                timeout=(10, timeout + 30)
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            elements = data.get("elements", [])
+            print(f"[+] Received {len(elements)} relation elements from OHM.")
+            return elements
+        except Exception as e:
+            if attempt == 2:
+                raise
+            print(f"    Retry {attempt + 1}/2 after error: {e}")
+            time.sleep(2)
 
 
 def extract_to_geodataframe(elements):
@@ -270,7 +278,9 @@ def process_map_pipeline(
     output_low=None,
     high_tolerance=0.001,
     standard_tolerance=0.024,
-    low_tolerance=0.05
+    low_tolerance=0.05,
+    max_sliver_distance=None,
+    fill_unmapped=False
 ):
     """
     Applies the Coastal Slivers Snapper algorithm using the reference land data,
@@ -284,9 +294,33 @@ def process_map_pipeline(
     if raw_gdf.crs != land_gdf.crs:
         raw_gdf = raw_gdf.to_crs(land_gdf.crs)
 
+    effective_sliver_dist = max_sliver_distance
+    if fill_unmapped and effective_sliver_dist is None:
+        effective_sliver_dist = 0.25
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        upscaled_gdf = enhance_coastlines_with_slivers(raw_gdf, land_gdf)
+        upscaled_gdf = enhance_coastlines_with_slivers(
+            raw_gdf, land_gdf, max_sliver_distance=effective_sliver_dist
+        )
+
+    if fill_unmapped:
+        print("[*] Filling unmapped land as neutral territory (no country)...")
+        try:
+            ref_union = land_gdf.geometry.buffer(0).union_all()
+        except AttributeError:
+            ref_union = land_gdf.geometry.buffer(0).unary_union
+        try:
+            mapped_union = upscaled_gdf.geometry.buffer(0).union_all()
+        except AttributeError:
+            mapped_union = upscaled_gdf.geometry.buffer(0).unary_union
+        unmapped_geom = sanitize_polygons(ref_union.difference(mapped_union))
+        if unmapped_geom is not None and not unmapped_geom.is_empty:
+            neutral_row = {col: None for col in upscaled_gdf.columns}
+            neutral_row["geometry"] = unmapped_geom
+            neutral_gdf = gpd.GeoDataFrame([neutral_row], crs=upscaled_gdf.crs)
+            upscaled_gdf = pd.concat([upscaled_gdf, neutral_gdf], ignore_index=True)
+            print("    Added neutral unmapped land feature.")
 
     # Recalculate areas based on clean snapped coastlines
     try:
@@ -305,6 +339,11 @@ def process_map_pipeline(
             high_gdf["geometry"] = high_gdf.geometry.simplify(
                 tolerance=high_tolerance, preserve_topology=True
             )
+            high_gdf["geometry"] = high_gdf.geometry.apply(
+                lambda g: make_valid(g) if g is not None and not g.is_valid else g
+            )
+        high_gdf["geometry"] = high_gdf.geometry.apply(sanitize_polygons)
+        high_gdf = high_gdf[high_gdf.geometry.notnull() & ~high_gdf.geometry.is_empty]
         print(f"[*] Writing High-Detail map to: {output_high}...")
         high_gdf.to_file(output_high, driver="GeoJSON")
         high_size = os.path.getsize(output_high) / (1024 * 1024)
@@ -320,6 +359,11 @@ def process_map_pipeline(
         std_gdf["geometry"] = std_gdf.geometry.simplify(
             tolerance=standard_tolerance, preserve_topology=True
         )
+        std_gdf["geometry"] = std_gdf.geometry.apply(
+            lambda g: make_valid(g) if g is not None and not g.is_valid else g
+        )
+        std_gdf["geometry"] = std_gdf.geometry.apply(sanitize_polygons)
+        std_gdf = std_gdf[std_gdf.geometry.notnull() & ~std_gdf.geometry.is_empty]
         print(f"[*] Writing Standard map to: {output_standard}...")
         std_gdf.to_file(output_standard, driver="GeoJSON")
         std_size = os.path.getsize(output_standard) / (1024 * 1024)
@@ -445,6 +489,20 @@ def main():
         default=180,
         help="OHM query timeout in seconds (default: 180)"
     )
+    parser.add_argument(
+        "--max-sliver-distance",
+        type=float,
+        default=None,
+        help=(
+            "Only claim missing land within this many degrees of mapped territory "
+            "(use for sparse snapshots such as 1519; default: fill all missing land)"
+        )
+    )
+    parser.add_argument(
+        "--fill-unmapped",
+        action="store_true",
+        help="Fill remaining unmapped land from the reference landmass as neutral land belonging to no country"
+    )
 
     args = parser.parse_args()
 
@@ -497,7 +555,9 @@ def main():
         output_low=out_low,
         high_tolerance=args.high_tolerance,
         standard_tolerance=args.standard_tolerance,
-        low_tolerance=args.low_tolerance
+        low_tolerance=args.low_tolerance,
+        max_sliver_distance=args.max_sliver_distance,
+        fill_unmapped=args.fill_unmapped
     )
 
     print("\n==========================================")

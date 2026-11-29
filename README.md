@@ -1,6 +1,6 @@
 # 🗺️ Historical World Borders GeoJSON
 
-High-quality, cleaned, and high-resolution historical world boundaries in GeoJSON format across key eras in modern history (**1789**, **1914**, **1936**, **1950**, **2010**, **2026**).
+High-quality, cleaned, and high-resolution historical world boundaries in GeoJSON format across key eras from the early modern period to the present (**1519**, **1785**, **1789**, **1914**, **1936**, **1950**, **2010**, **2026**).
 
 Enhanced with high-fidelity modern coastlines, solving the jagged borders, missing islands, and coastal-sliver issues common in raw historical shapefiles.
 
@@ -14,6 +14,8 @@ We provide three tiers of resolution for each historical era:
 
 | Year | Era / Description | Ultra High-Detail (4K / GIS) | Standard (Web-Ready / < 5MB) | Low (Fast / < 2MB) |
 | :--- | :--- | :---: | :---: | :---: |
+| **1519** | Age of Exploration / Early Modern | [Download (7.0 MB)](maps/high-detail/world_1519.geojson) | [Download (1.5 MB)](maps/standard/world_1519.geojson) | [Download (0.6 MB)](maps/low/world_1519.geojson) |
+| **1785** | Late Early Modern / Eve of Revolution | [Download (24.8 MB)](maps/high-detail/world_1785.geojson) | [Download (5.0 MB)](maps/standard/world_1785.geojson) | [Download (1.8 MB)](maps/low/world_1785.geojson) |
 | **1789** | French Revolution / Late Early Modern | [Download (24.6 MB)](maps/high-detail/world_1789.geojson) | [Download (5.0 MB)](maps/standard/world_1789.geojson) | [Download (1.8 MB)](maps/low/world_1789.geojson) |
 | **1914** | Eve of World War I | [Download (25.0 MB)](maps/high-detail/world_1914.geojson) | [Download (4.9 MB)](maps/standard/world_1914.geojson) | [Download (1.8 MB)](maps/low/world_1914.geojson) |
 | **1936** | Interwar / Pre-WWII | [Download (22.5 MB)](maps/high-detail/world_1936.geojson) | [Download (4.5 MB)](maps/standard/world_1936.geojson) | [Download (1.4 MB)](maps/low/world_1936.geojson) |
@@ -24,6 +26,9 @@ We provide three tiers of resolution for each historical era:
 - **Ultra High-Detail (~23-25 MB)**: Ultra-dense coordinates with sub-kilometer fidelity for 4K video rendering, GIS analysis (QGIS, ArcGIS), and high-resolution prints.
 - **Standard (Web-Ready) (~4.6 MB)**: Lightweight, smooth, topology-preserving geometry (< 5 MB) optimized for Web apps (Leaflet, Mapbox, D3.js) and fast network transfers.
 - **Low (Fast / Mobile) (< 2 MB)**: Ultra-compact, topology-preserved geometry with 4-decimal precision (~1.4 MB) optimized for instant mobile loading, low-bandwidth environments, and high-performance charting.
+
+> [!NOTE]
+> **1519 coverage**: OpenHistoricalMap has detailed borders for Europe, the Mediterranean, the Middle East, South/East Asia, Mesoamerica, the Andes, and parts of West Africa in 1519, but no complete global coverage. The 1519 map therefore shows only mapped polities; unmapped regions are intentionally left blank instead of being assigned to the nearest state. This is why its files are smaller than the other eras.
 
 > [!TIP]
 > **Interactive GitHub Preview**: All files render interactively right in GitHub's web interface! You can click on any map link above to pan, zoom, and inspect historical borders directly in your browser.
@@ -109,10 +114,26 @@ python tools/upscale_coastlines.py \
   --output path/to/upscaled_map.geojson
 ```
 
+### Sparse historical snapshots
+
+For eras where the source data does not cover the whole world (such as **1519**), pass
+`--max-sliver-distance` to only snap coastal gaps within that many degrees of mapped
+territory. Unmapped interiors are left blank rather than being claimed by the nearest
+country:
+
+```bash
+python tools/extract_ohm.py --year 1519 --max-sliver-distance 0.5 \
+  --output-high maps/high-detail/world_1519.geojson \
+  --output-standard maps/standard/world_1519.geojson \
+  --output-low maps/low/world_1519.geojson
+```
+
 ---
 
 ## 🗺️ Roadmap
 We plan to release additional historical eras:
+- [x] **1519**: Age of Exploration / Early Modern
+- [x] **1785**: Late Early Modern / Eve of Revolution
 - [x] **1789**: French Revolution / Late Early Modern
 - [x] **1936**: Interwar / Pre-WWII
 - [x] **1950**: Early Cold War / Post-WWII

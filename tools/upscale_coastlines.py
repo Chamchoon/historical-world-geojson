@@ -17,18 +17,32 @@ import os
 import sys
 import argparse
 import warnings
+import numpy as np
 import pandas as pd
 import geopandas as gpd
 from shapely.ops import unary_union
-from shapely.geometry import Polygon, MultiPolygon
+from shapely.geometry import Polygon, MultiPolygon, box
+from shapely import make_valid
+
+
+def _strip_degenerate_holes(poly):
+    """Removes zero-area interior rings left behind by make_valid()."""
+    if not poly.interiors:
+        return poly
+    holes = [ring for ring in poly.interiors if Polygon(ring).area > 1e-12]
+    if len(holes) == len(poly.interiors):
+        return poly
+    return Polygon(poly.exterior, holes)
 
 
 def sanitize_polygons(geom):
-    """Ensures geometries are strictly Polygon or MultiPolygon, removing LineStrings/Points."""
+    """Ensures geometries are valid and strictly Polygon or MultiPolygon."""
     if geom is None or geom.is_empty:
         return None
-    if geom.geom_type in ['Polygon', 'MultiPolygon']:
-        return geom
+    if not geom.is_valid:
+        geom = make_valid(geom)
+        if geom.is_empty:
+            return None
     if geom.geom_type == 'GeometryCollection':
         polys = [
             g for g in geom.geoms 
@@ -36,7 +50,20 @@ def sanitize_polygons(geom):
         ]
         if not polys:
             return None
-        return unary_union(polys)
+        geom = unary_union(polys)
+    if geom.geom_type == 'Polygon':
+        geom = _strip_degenerate_holes(geom)
+        return geom if geom.area > 1e-7 else None
+    if geom.geom_type == 'MultiPolygon':
+        parts = [
+            _strip_degenerate_holes(p)
+            for p in geom.geoms
+            if not p.is_empty and p.area > 1e-7
+        ]
+        parts = [p for p in parts if not p.is_empty and p.area > 1e-7]
+        if not parts:
+            return None
+        return MultiPolygon(parts)
     return None
 
 
@@ -62,8 +89,42 @@ def clean_target_geom(geom):
     return None
 
 
-def enhance_coastlines_with_slivers(target_gdf, land_gdf):
-    """Snaps low-res polygons to high-res coastlines without overlapping inland borders."""
+def split_slivers_by_grid(slivers_gdf, cell_size=1.0):
+    """Splits long, connected slivers into small grid cells.
+
+    A single connected coastal sliver can stretch across thousands of kilometres
+    (e.g. the Arctic coast). Assigning it wholesale to the nearest country creates
+    implausible territories. Splitting into cells lets each segment be claimed by
+    the country that is actually nearest to it.
+    """
+    if slivers_gdf.empty:
+        return slivers_gdf
+
+    minx, miny, maxx, maxy = slivers_gdf.total_bounds
+    xs = np.arange(minx, maxx, cell_size)
+    ys = np.arange(miny, maxy, cell_size)
+    cells = [box(x, y, x + cell_size, y + cell_size) for x in xs for y in ys]
+    grid = gpd.GeoDataFrame(geometry=cells, crs=slivers_gdf.crs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        split = gpd.overlay(slivers_gdf, grid, how="intersection")
+
+    return split[split.geometry.notnull() & ~split.geometry.is_empty].reset_index(drop=True)
+
+
+def enhance_coastlines_with_slivers(target_gdf, land_gdf, max_sliver_distance=None):
+    """Snaps low-res polygons to high-res coastlines without overlapping inland borders.
+
+    Args:
+        target_gdf: Historical polygons to refine.
+        land_gdf: High-resolution reference land polygons.
+        max_sliver_distance: Optional maximum distance in degrees from existing
+            historical territory for a missing-land sliver to be claimed. This is
+            useful for sparse historical snapshots (e.g. 1519) where large parts of
+            the world are unmapped and would otherwise be assigned wholesale to the
+            nearest country. When None (default), all missing land is filled.
+    """
     print("  -> Cleaning input geometries...")
     target_gdf['geometry'] = target_gdf.geometry.apply(clean_target_geom)
     target_gdf = target_gdf[target_gdf.geometry.notnull() & ~target_gdf.geometry.is_empty].reset_index(drop=True)
@@ -87,12 +148,34 @@ def enhance_coastlines_with_slivers(target_gdf, land_gdf):
     # 3. Find missing coastal slivers against the reference land
     print("  -> Identifying missing coastal slivers (difference)...")
     missing_land = gpd.overlay(ref_land_gdf, hist_land, how='difference')
-    
+
+    # Optionally restrict slivers to a corridor around mapped historical territory.
+    # This prevents sparse snapshots from absorbing whole unmapped continents.
+    if max_sliver_distance is not None and not missing_land.empty:
+        print(f"  -> Restricting slivers to {max_sliver_distance}° of historical territory...")
+        try:
+            hist_union = hist_land.geometry.union_all()
+        except AttributeError:
+            hist_union = hist_land.geometry.unary_union
+        near_hist = hist_union.buffer(max_sliver_distance)
+        missing_land = missing_land.copy()
+        missing_land['geometry'] = missing_land.geometry.intersection(near_hist)
+        missing_land = missing_land[
+            missing_land.geometry.notnull() & ~missing_land.geometry.is_empty
+        ].reset_index(drop=True)
+
     # Explode into individual island / coastal sliver polygons
     print("  -> Processing individual slivers...")
     missing_slivers = missing_land.explode(index_parts=False).reset_index(drop=True)
     missing_slivers = missing_slivers[missing_slivers.geometry.area > 1e-7].reset_index(drop=True)
-    
+
+    # In sparse mode, split long slivers so no single country can absorb an
+    # entire continent just because it is nearest to one end of it.
+    if max_sliver_distance is not None and not missing_slivers.empty:
+        print("  -> Splitting long slivers into grid cells...")
+        missing_slivers = split_slivers_by_grid(missing_slivers, cell_size=1.0)
+        missing_slivers = missing_slivers[missing_slivers.geometry.area > 1e-7].reset_index(drop=True)
+
     # 4. Assign each sliver to the nearest historical country
     print("  -> Snapping slivers to nearest countries (sjoin_nearest)...")
     slivers_with_country = gpd.sjoin_nearest(missing_slivers, target_gdf, how='left')
@@ -124,7 +207,7 @@ def enhance_coastlines_with_slivers(target_gdf, land_gdf):
     return final_gdf
 
 
-def upscale_map(input_file, output_file, reference_file):
+def upscale_map(input_file, output_file, reference_file, max_sliver_distance=None):
     print(f"\n==========================================")
     print(f"🗺️  Historical Map Coastline Upscaler")
     print(f"==========================================")
@@ -161,7 +244,9 @@ def upscale_map(input_file, output_file, reference_file):
     print("\nRunning Coastal Slivers Snapping...")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        cleaned_gdf = enhance_coastlines_with_slivers(target_gdf, land_gdf)
+        cleaned_gdf = enhance_coastlines_with_slivers(
+            target_gdf, land_gdf, max_sliver_distance=max_sliver_distance
+        )
 
     # Ensure parent output directory exists
     out_dir = os.path.dirname(output_file)
@@ -186,9 +271,15 @@ def main():
     parser.add_argument("-i", "--input", required=True, help="Path to input raw historical GeoJSON")
     parser.add_argument("-o", "--output", required=True, help="Path to output upscaled GeoJSON")
     parser.add_argument("-r", "--reference", required=True, help="Path to high-resolution reference land/coastlines (GeoJSON or Shapefile, e.g. Natural Earth 10m)")
+    parser.add_argument(
+        "--max-sliver-distance",
+        type=float,
+        default=None,
+        help="Only claim missing land within this many degrees of mapped territory (for sparse snapshots)",
+    )
 
     args = parser.parse_args()
-    upscale_map(args.input, args.output, args.reference)
+    upscale_map(args.input, args.output, args.reference, max_sliver_distance=args.max_sliver_distance)
 
 
 if __name__ == "__main__":
