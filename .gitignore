@@ -10,5 +10,4 @@ __pycache__/
 
 # Local Natural Earth reference data
 tools/reference_data/
-*1516*.geojson
 
